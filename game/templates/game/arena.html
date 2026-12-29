@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Neon Air Hockey - Room: {{ room_name }}</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        canvas { cursor: none; }
+    </style>
+</head>
+<body class="bg-slate-950 text-white min-h-screen flex flex-col items-center justify-center overflow-hidden select-none">
+
+    <!-- Top Scoreboard HUD -->
+    <div class="w-[800px] flex justify-between items-center mb-3 px-4">
+        <div class="flex items-center gap-3">
+            <span class="w-3 h-3 rounded-full bg-cyan-400 shadow-[0_0_10px_#22d3ee]"></span>
+            <span id="p1-name" class="font-bold text-cyan-400 tracking-wide">P1</span>
+            <span id="score-p1" class="text-3xl font-black ml-2">0</span>
+        </div>
+
+        <div class="text-center">
+            <div class="text-xs text-slate-500 uppercase tracking-widest">Room: {{ room_name }}</div>
+            <div id="status-text" class="text-xs font-semibold text-amber-400">Connecting...</div>
+        </div>
+
+        <div class="flex items-center gap-3">
+            <span id="score-p2" class="text-3xl font-black mr-2">0</span>
+            <span id="p2-name" class="font-bold text-fuchsia-400 tracking-wide">Waiting...</span>
+            <span class="w-3 h-3 rounded-full bg-fuchsia-400 shadow-[0_0_10px_#e879f9]"></span>
+        </div>
+    </div>
+
+    <!-- Game Canvas -->
+    <div id="canvas-wrapper" class="relative rounded-xl border-2 border-slate-700 shadow-[0_0_50px_rgba(34,211,238,0.15)]">
+        <canvas id="gameCanvas" width="800" height="450" class="rounded-lg bg-[#050814] block"></canvas>
+    </div>
+
+    <div class="mt-3 text-xs text-slate-400 flex gap-6">
+        <span><b class="text-amber-400">⚡ Yellow Orb:</b> Speed Boost</span>
+        <span><b class="text-emerald-400">🛡 Green Orb:</b> Shield Wall</span>
+        <span><b class="text-rose-400">🔻 Red Orb:</b> Shrink Opponent</span>
+        <a href="{% url 'lobby' %}" class="text-slate-500 hover:text-white underline ml-4">Exit Room</a>
+    </div>
+
+    <script>
+        const roomName = "{{ room_name }}";
+        const wsScheme = window.location.protocol === "https:" ? "wss" : "ws";
+        const socket = new WebSocket(`${wsScheme}://${window.location.host}/ws/game/${roomName}/`);
+
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const W = canvas.width, H = canvas.height;
+
+        let myRole = null;
+        let gameReady = false;
+        let shakeTimer = 0;
+
+        // Game Entities
+        const p1 = { x: 80, y: H/2, r: 26, color: '#22d3ee', shield: 0, shrink: 0 };
+        const p2 = { x: W-80, y: H/2, r: 26, color: '#e879f9', shield: 0, shrink: 0 };
+        const puck = { x: W/2, y: H/2, vx: 6, vy: 3, r: 12, trail: [] };
+        let scores = { p1: 0, p2: 0 };
+        let powerUp = null;
+        let particles = [];
+
+        socket.onmessage = (e) => {
+            const data = JSON.parse(e.data);
+            if (data.type === 'init') {
+                myRole = data.role;
+                document.getElementById('status-text').innerText = `You are ${myRole.toUpperCase()} (${data.username})`;
+            } else if (data.type === 'room_update') {
+                gameReady = data.ready;
+                document.getElementById('p1-name').innerText = data.players[0] || 'Waiting...';
+                document.getElementById('p2-name').innerText = data.players[1] || 'Waiting...';
+                document.getElementById('status-text').innerText = gameReady ? 'MATCH LIVE!' : 'Waiting for opponent...';
+                document.getElementById('status-text').className = gameReady ? 'text-xs font-bold text-emerald-400' : 'text-xs font-semibold text-amber-400';
+            } else if (data.type === 'paddle') {
+                const target = data.role === 'p1' ? p1 : p2;
+                target.x = data.x; target.y = data.y;
+            } else if (data.type === 'state' && myRole === 'p2') {
+                puck.x = data.puck.x; puck.y = data.puck.y;
+                puck.vx = data.puck.vx; puck.vy = data.puck.vy;
+                scores = data.scores;
+                powerUp = data.powerUp;
+                p1.shield = data.p1s; p1.shrink = data.p1k;
+                p2.shield = data.p2s; p2.shrink = data.p2k;
+                updateScoreUI();
+            } else if (data.type === 'fx') {
+                spawnParticles(data.x, data.y, data.color, 18);
+                shakeTimer = 8;
+            }
+        };
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (!myRole) return;
+            const rect = canvas.getBoundingClientRect();
+            let mx = e.clientX - rect.left;
+            let my = e.clientY - rect.top;
+
+            if (myRole === 'p1') {
+                p1.x = Math.max(p1.r, Math.min(W/2 - p1.r - 4, mx));
+                p1.y = Math.max(p1.r, Math.min(H - p1.r, my));
+                socket.send(JSON.stringify({ type: 'paddle', role: 'p1', x: p1.x, y: p1.y }));
+            } else {
+                p2.x = Math.max(W/2 + p2.r + 4, Math.min(W - p2.r, mx));
+                p2.y = Math.max(p2.r, Math.min(H - p2.r, my));
+                socket.send(JSON.stringify({ type: 'paddle', role: 'p2', x: p2.x, y: p2.y }));
+            }
+        });
+
+        function spawnParticles(x, y, color, count=12) {
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = Math.random() * 5 + 2;
+                particles.push({ x, y, vx: Math.cos(angle)*speed, vy: Math.sin(angle)*speed, life: 1, color });
+            }
+        }
+
+        function updateScoreUI() {
+            document.getElementById('score-p1').innerText = scores.p1;
+            document.getElementById('score-p2').innerText = scores.p2;
+        }
+
+        function resetPuck(dir) {
+            puck.x = W/2; puck.y = H/2;
+            puck.vx = dir * 5.5;
+            puck.vy = (Math.random() - 0.5) * 5;
+            puck.trail = [];
+        }
+
+        setInterval(() => {
+            if (myRole === 'p1' && gameReady && !powerUp) {
+                const types = ['speed', 'shield', 'shrink'];
+                powerUp = {
+                    x: W/2 + (Math.random() - 0.5) * 200,
+                    y: 70 + Math.random() * (H - 140),
+                    r: 14,
+                    type: types[Math.floor(Math.random() * types.length)]
+                };
+            }
+        }, 7000);
+
+        function checkPaddleCollision(p) {
+            const dx = puck.x - p.x, dy = puck.y - p.y;
+            const dist = Math.hypot(dx, dy);
+            const effR = p.shrink > 0 ? p.r * 0.65 : p.r;
+            if (dist < effR + puck.r) {
+                const angle = Math.atan2(dy, dx);
+                const speed = Math.min(Math.hypot(puck.vx, puck.vy) * 1.07 + 0.5, 16);
+                puck.vx = Math.cos(angle) * speed;
+                puck.vy = Math.sin(angle) * speed;
+                puck.x = p.x + Math.cos(angle) * (effR + puck.r + 1);
+                puck.y = p.y + Math.sin(angle) * (effR + puck.r + 1);
+                spawnParticles(puck.x, puck.y, p.color, 14);
+                shakeTimer = 6;
+                socket.send(JSON.stringify({ type: 'fx', x: puck.x, y: puck.y, color: p.color }));
+            }
+        }
+
+        function updatePhysics() {
+            if (myRole !== 'p1' || !gameReady) return;
+
+            puck.x += puck.vx; puck.y += puck.vy;
+            if (p1.shield > 0) p1.shield--;
+            if (p2.shield > 0) p2.shield--;
+            if (p1.shrink > 0) p1.shrink--;
+            if (p2.shrink > 0) p2.shrink--;
+
+            if (puck.y - puck.r < 0 || puck.y + puck.r > H) {
+                puck.vy *= -1;
+                puck.y = Math.max(puck.r, Math.min(H - puck.r, puck.y));
+            }
+
+            const goalTop = H/2 - 75, goalBot = H/2 + 75;
+            const inGoal = puck.y > goalTop && puck.y < goalBot;
+
+            if (puck.x - puck.r < 0) {
+                if (inGoal && p1.shield <= 0) {
+                    scores.p2++; updateScoreUI();
+                    spawnParticles(10, puck.y, p2.color, 25); shakeTimer = 12;
+                    socket.send(JSON.stringify({ type: 'fx', x: 10, y: puck.y, color: p2.color }));
+                    resetPuck(1);
+                } else { puck.vx *= -1; puck.x = puck.r; }
+            }
+            if (puck.x + puck.r > W) {
+                if (inGoal && p2.shield <= 0) {
+                    scores.p1++; updateScoreUI();
+                    spawnParticles(W-10, puck.y, p1.color, 25); shakeTimer = 12;
+                    socket.send(JSON.stringify({ type: 'fx', x: W-10, y: puck.y, color: p1.color }));
+                    resetPuck(-1);
+                } else { puck.vx *= -1; puck.x = W - puck.r; }
+            }
+
+            checkPaddleCollision(p1);
+            checkPaddleCollision(p2);
+
+            if (powerUp && Math.hypot(puck.x - powerUp.x, puck.y - powerUp.y) < puck.r + powerUp.r) {
+                const hitter = puck.vx > 0 ? p1 : p2;
+                const opp = puck.vx > 0 ? p2 : p1;
+                if (powerUp.type === 'speed') { puck.vx *= 1.5; puck.vy *= 1.5; }
+                if (powerUp.type === 'shield') hitter.shield = 300;
+                if (powerUp.type === 'shrink') opp.shrink = 300;
+                spawnParticles(powerUp.x, powerUp.y, '#fbbf24', 20);
+                powerUp = null;
+            }
+
+            socket.send(JSON.stringify({
+                type: 'state', puck: { x: puck.x, y: puck.y, vx: puck.vx, vy: puck.vy },
+                scores, powerUp, p1s: p1.shield, p1k: p1.shrink, p2s: p2.shield, p2k: p2.shrink
+            }));
+        }
+
+        function draw() {
+            ctx.save();
+            if (shakeTimer > 0) {
+                ctx.translate((Math.random()-0.5)*shakeTimer, (Math.random()-0.5)*shakeTimer);
+                shakeTimer--;
+            }
+
+            ctx.fillStyle = '#050814';
+            ctx.fillRect(0, 0, W, H);
+
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(W/2, 0); ctx.lineTo(W/2, H); ctx.stroke();
+            ctx.beginPath(); ctx.arc(W/2, H/2, 65, 0, Math.PI*2); ctx.stroke();
+
+            ctx.lineWidth = 6;
+            ctx.strokeStyle = p1.shield > 0 ? '#10b981' : '#22d3ee';
+            ctx.beginPath(); ctx.moveTo(2, H/2-75); ctx.lineTo(2, H/2+75); ctx.stroke();
+            ctx.strokeStyle = p2.shield > 0 ? '#10b981' : '#e879f9';
+            ctx.beginPath(); ctx.moveTo(W-2, H/2-75); ctx.lineTo(W-2, H/2+75); ctx.stroke();
+
+            if (powerUp) {
+                const c = powerUp.type === 'speed' ? '#fbbf24' : powerUp.type === 'shield' ? '#10b981' : '#f43f5e';
+                ctx.shadowBlur = 18; ctx.shadowColor = c;
+                ctx.fillStyle = c;
+                ctx.beginPath(); ctx.arc(powerUp.x, powerUp.y, powerUp.r, 0, Math.PI*2); ctx.fill();
+                ctx.shadowBlur = 0;
+            }
+
+            puck.trail.push({ x: puck.x, y: puck.y });
+            if (puck.trail.length > 10) puck.trail.shift();
+            puck.trail.forEach((t, i) => {
+                ctx.fillStyle = `rgba(255,255,255,${i / 25})`;
+                ctx.beginPath(); ctx.arc(t.x, t.y, puck.r * (i/10), 0, Math.PI*2); ctx.fill();
+            });
+
+            ctx.shadowBlur = 20; ctx.shadowColor = '#fff';
+            ctx.fillStyle = '#fff';
+            ctx.beginPath(); ctx.arc(puck.x, puck.y, puck.r, 0, Math.PI*2); ctx.fill();
+            ctx.shadowBlur = 0;
+
+            [p1, p2].forEach(p => {
+                const r = p.shrink > 0 ? p.r * 0.65 : p.r;
+                ctx.shadowBlur = 20; ctx.shadowColor = p.color;
+                ctx.strokeStyle = p.color; ctx.lineWidth = 4;
+                ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI*2); ctx.stroke();
+                ctx.fillStyle = p.color + '33'; ctx.fill();
+                ctx.shadowBlur = 0;
+            });
+
+            particles.forEach((pt, idx) => {
+                pt.x += pt.vx; pt.y += pt.vy; pt.life -= 0.04;
+                if (pt.life <= 0) return particles.splice(idx, 1);
+                ctx.globalAlpha = pt.life;
+                ctx.fillStyle = pt.color;
+                ctx.beginPath(); ctx.arc(pt.x, pt.y, 3, 0, Math.PI*2); ctx.fill();
+                ctx.globalAlpha = 1;
+            });
+
+            ctx.restore();
+            updatePhysics();
+            requestAnimationFrame(draw);
+        }
+        draw();
+    </script>
+</body>
+</html>
